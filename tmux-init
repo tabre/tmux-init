@@ -1,0 +1,178 @@
+#!/bin/bash
+
+config_file="$HOME/.config/tmux-init/config.json"
+
+if ! command -v tmux &> /dev/null; then
+    echo "Error: tmux is not installed." >&2
+    exit 1
+fi
+
+if ! command -v jq &> /dev/null; then
+    echo "Error: jq is not installed." >&2
+    exit 1
+fi
+
+while getopts "c:" opt; do
+    case "$opt" in
+        c) config_file="$OPTARG" ;;
+        *) echo "Usage: $0 [-c config_file]" >&2; exit 1 ;;
+    esac
+done
+
+validate_config() {
+    local file="$1"
+
+    if ! jq -e . "$file" &> /dev/null; then
+        echo "Error: Config is not valid JSON." >&2
+        return 1
+    fi
+
+    local errors
+    errors=$( {
+        validate_top_level "$file"
+        validate_sessions "$file"
+        validate_windows "$file"
+        validate_sequence_items "$file"
+    } | grep -v '^$' )
+
+    if [[ -n "$errors" ]]; then
+        echo "Config validation errors:" >&2
+        echo "$errors" >&2
+        return 1
+    fi
+
+    return 0
+}
+
+validate_top_level() {
+    jq -r 'if type != "object" then "Config must be a JSON object." else empty end' "$1"
+}
+
+validate_sessions() {
+    jq -r '
+        if type == "object" then
+            to_entries[] | .key as $sk | .value |
+                if type != "object" then "Session \"\($sk)\" must be an object."
+                elif has("windows") | not then "Session \"\($sk)\" is missing \"windows\" key."
+                elif .windows | type != "array" then "Session \"\($sk)\".windows must be an array."
+                else empty end
+        else empty end
+    ' "$1"
+}
+
+validate_windows() {
+    jq -r '
+        if type == "object" then
+            to_entries[] | .key as $sk | .value |
+                select(type == "object" and has("windows") and (.windows | type == "array")) |
+                .windows[] |
+                if has("name") | not then "Session \"\($sk)\", window \"\(.name // "?")\": missing \"name\" key."
+                elif .name | type != "string" then "Session \"\($sk)\", window \"\(.name)\": \"name\" must be a string."
+                else empty end,
+                if has("default") and (.default | type != "boolean") then
+                    "Session \"\($sk)\", window \"\(.name // "?")\": \"default\" must be a boolean."
+                else empty end,
+                if has("sequence") and (.sequence | type != "array") then
+                    "Session \"\($sk)\", window \"\(.name // "?")\": \"sequence\" must be an array."
+                else empty end
+        else empty end
+    ' "$1"
+}
+
+validate_sequence_items() {
+    jq -r '
+        if type == "object" then
+            to_entries[] | .key as $sk | .value |
+                select(type == "object" and has("windows") and (.windows | type == "array")) |
+                .windows[] | select(type == "object" and has("sequence") and (.sequence | type == "array")) |
+                .name as $wname |
+                .sequence[] |
+                if type != "object" then
+                    "Session \"\($sk)\", window \"\($wname // "?")\": sequence must be an object."
+                else
+                    (if has("op") | not then
+                        "Session \"\($sk)\", window \"\($wname // "?")\": sequence missing \"op\" key."
+                     elif .op | type != "string" then
+                        "Session \"\($sk)\", window \"\($wname // "?")\": sequence \"op\" must be a string."
+                     else empty end),
+                    (if has("args") | not then
+                        "Session \"\($sk)\", window \"\($wname // "?")\": sequence missing \"args\" key."
+                     elif .args | type != "array" then
+                        "Session \"\($sk)\", window \"\($wname // "?")\": sequence \"args\" must be an array."
+                     elif [.args[] | select(type != "string")] | length > 0 then
+                        "Session \"\($sk)\", window \"\($wname // "?")\": sequence \"args\" must be an array of strings."
+                     else empty end)
+                end
+        else empty end
+    ' "$1"
+}
+
+tm_create_session() {
+    tmux new -s $1 -d
+}
+
+tm_exec() {
+    ses_name=$1 
+    op=$2
+    shift 2
+
+    tmux $op -t $ses_name "$@"
+}
+
+if ! validate_config "$config_file"; then
+    exit 1
+fi
+
+default_ses=
+while IFS= read -r entry; do
+    ses_name=$(jq -r '.key' <<< "$entry")
+    ses_cfg=$(jq -c '.value' <<< "$entry")
+
+    if tmux has-session -t "$ses_name" &> /dev/null; then
+        echo "Session ${ses_name} already exists. Skipping."
+        continue
+    fi
+
+    tm_create_session "$ses_name"
+
+    first_win=true
+    default_win=
+    while IFS= read -r win; do
+        win_name=$(jq -r '.name' <<< "$win")
+
+        if [ "$first_win" = true ]; then
+            tm_exec $ses_name rename-window "$win_name"
+            first_win=false
+        else
+            tm_exec $ses_name new-window
+            tm_exec $ses_name rename-window "$win_name"
+        fi
+
+        is_default=$(jq -r '.default // false' <<< "$win")
+        if [ "$is_default" = true ] && [ -z "$default_win" ]; then
+            default_win="$win_name"
+        fi
+
+        while IFS= read -r seq; do
+            op=$(jq -r '.op' <<< "$seq")
+            args=()
+            while IFS= read -r arg; do
+                args+=("$arg")
+            done < <(jq -r '.args // [] | .[]' <<< "$seq")
+            tm_exec $ses_name "$op" "${args[@]}"
+        done < <(jq -c '.sequence // [] | .[]' <<< "$win")
+    done < <(jq -c '.windows // [] | .[]' <<< "$ses_cfg")
+
+    if [ -n "$default_win" ]; then
+        tmux select-window -t $ses_name:$default_win
+    fi
+
+    ses_default=$(jq -r '.default // false' <<< "$ses_cfg")
+    if [ "$ses_default" = true ] && [ -z "$default_ses" ]; then
+        default_ses="$ses_name"
+    fi
+done < <(jq -c 'to_entries[]' "$config_file")
+
+if [ -n "$default_ses" ]; then
+    tmux attach -t "$default_ses"
+fi

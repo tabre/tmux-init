@@ -1,0 +1,55 @@
+{
+    "test": {
+        "windows": [
+            {
+                "name": "term",
+                "sequence": [
+                    {
+                        "op": "send-keys",
+                        "args": ["btop", "C-m"]
+                    },
+                    {
+                        "op": "split-window",
+                        "args": ["-h"]
+                    }
+                ],
+                "default": true
+            },
+            {
+                "name": "config",
+                "sequence": [
+                    {
+                        "op": "send-keys",
+                        "args": [
+                            "cd ~/.config", "C-m",
+                            "vim -O hypr/window_rules.lua hypr/hyprpaper.conf", "C-m"
+                        ]
+                    }
+                ]
+            },
+            {
+                "name": "yazi",
+                "sequence": [
+                    {
+                        "op": "send-keys",
+                        "args": [
+                            "yazi", "C-m" 
+                        ]
+                    }
+                ]
+            },
+            {
+                "name": "dev",
+                "sequence": [
+                    {
+                        "op": "send-keys",
+                        "args": [
+                            "cd ~/repos", "C-m" 
+                        ]
+                    }
+                ]
+            }
+        ],
+        "default": true
+    }
+}
